@@ -1,6 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { Amplify } from 'aws-amplify';
-import { signIn, signOut, getCurrentUser } from 'aws-amplify/auth';
+import {
+  signIn,
+  signOut,
+  getCurrentUser
+} from 'aws-amplify/auth';
+
+import {
+  getMyMemberProfile,
+  registerMember,
+  getAdminMembers,
+  updateAdminMember
+} from './api';
+
+if (import.meta.env.DEV) {
+  window.testBaylineAdmin = getAdminMembers;
+}
 
 import {
   Activity, ArrowUpRight, BookOpen, BriefcaseBusiness,
@@ -14,9 +29,18 @@ Amplify.configure({
     Cognito: {
       userPoolId: 'us-east-2_CvIfxfgzi',
       userPoolClientId: '7e59btmqqpt7b5la3vh2vhj9ts',
+
       loginWith: {
         email: true,
-        username: true
+        username: true,
+
+        oauth: {
+          domain: 'us-east-2cvifxfgzi.auth.us-east-2.amazoncognito.com',
+          scopes: ['openid', 'email', 'phone'],
+          redirectSignIn: ['https://bayline-rp.com'],
+          redirectSignOut: ['https://bayline-rp.com'],
+          responseType: 'code'
+        }
       }
     }
   }
@@ -104,12 +128,13 @@ function App() {
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
   const [currentUser, setCurrentUser] = useState(null);
-
-  useEffect(() => {
-    getCurrentUser()
-      .then(user => setCurrentUser(user))
-      .catch(() => setCurrentUser(null));
-  }, []);
+  const [memberProfile, setMemberProfile] = useState(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [adminMembers, setAdminMembers] = useState([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState('');
+  const [adminSearch, setAdminSearch] = useState('');
+  
 
   const go = (name) => {
     setPage(name);
@@ -121,50 +146,160 @@ function App() {
     window.open(DISCORD_URL, '_blank', 'noopener,noreferrer');
   };
 
-  const handleLogin = async (e) => {
-    e.preventDefault();
-    setLoginError('');
+const loadMemberProfile = async () => {
+  console.log('Loading Bayline member profile...');
+  setProfileLoading(true);
+
+  try {
+    let result = await getMyMemberProfile();
+    console.log('Member profile API result:', result);
+
+    // New authenticated accounts receive Applicant status only.
+    if (!result.member) {
+      result = await registerMember();
+    }
+
+    setMemberProfile(result.member);
+    return result.member;
+
+  } catch (error) {
+    console.error('Member profile error:', error);
+    throw error;
+
+  } finally {
+    setProfileLoading(false);
+  }
+};
+
+useEffect(() => {
+  const initializeAccount = async () => {
     setLoginLoading(true);
 
     try {
-      const result = await signIn({
-        username: loginIdentifier.trim(),
-        password: loginPassword
-      });
+      const user = await getCurrentUser();
 
-      if (result.isSignedIn) {
-        const user = await getCurrentUser();
-        setCurrentUser(user);
-        setLoginPassword('');
-        setLoginIdentifier('');
-        setLoginOpen(false);
-      } else {
-        setLoginError(
-          'Additional verification is required. Please use the Cognito sign-in page to complete authentication.'
+      setCurrentUser(user);
+      setLoginOpen(false);
+      setLoginError('');
+
+      try {
+        await loadMemberProfile();
+      } catch (profileError) {
+        console.error(
+          'Unable to restore member profile:',
+          profileError
         );
+
+        setMemberProfile(null);
       }
-    } catch (error) {
-      setLoginError(
-        error.message || 'Unable to sign in. Please check your credentials.'
+
+    } catch (authError) {
+      console.log(
+        'No authenticated session:',
+        authError
       );
+
+      setCurrentUser(null);
+      setMemberProfile(null);
+
     } finally {
       setLoginLoading(false);
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await signOut();
-      setCurrentUser(null);
-      setLoginPassword('');
-      setLoginIdentifier('');
-      setLoginError('');
-      setLoginOpen(false);
-    } catch (error) {
-      setLoginError('Unable to sign out. Please try again.');
-    }
-  };
+  initializeAccount();
+}, []);
 
+const handleLogin = async (e) => {
+  e.preventDefault();
+  setLoginError('');
+  setLoginLoading(true);
+
+  try {
+    let user;
+
+    // Check whether Cognito already has an active session.
+    try {
+      user = await getCurrentUser();
+    } catch {
+      user = null;
+    }
+
+    // Only sign in if no active session exists.
+    if (!user) {
+      const result = await signIn({
+        username: loginIdentifier.trim(),
+        password: loginPassword
+      });
+
+      if (!result.isSignedIn) {
+        setLoginError(
+          'Additional verification is required.'
+        );
+        return;
+      }
+
+      user = await getCurrentUser();
+    }
+
+    setCurrentUser(user);
+    setLoginPassword('');
+    setLoginIdentifier('');
+    setLoginOpen(false);
+
+    // Load the member profile separately.
+    try {
+      await loadMemberProfile();
+    } catch (profileError) {
+      console.error('Member profile error:', profileError);
+      setMemberProfile(null);
+    }
+
+  } catch (error) {
+    console.error('Login error:', error);
+
+    setLoginError(
+      error.message || 'Unable to sign in.'
+    );
+
+  } finally {
+    setLoginLoading(false);
+  }
+};
+
+const handleLogout = async () => {
+  try {
+    await signOut();
+
+    setCurrentUser(null);
+    setMemberProfile(null);
+    setLoginPassword('');
+    setLoginIdentifier('');
+    setLoginError('');
+    setLoginOpen(false);
+
+  } catch (error) {
+    setLoginError('Unable to sign out. Please try again.');
+  }
+};
+const isWebsiteAdmin =
+  memberProfile?.roles?.includes('Founder/CEO') ||
+  memberProfile?.roles?.includes('Website Administrator');
+
+const loadAdminMembers = async () => {
+  setAdminLoading(true);
+  setAdminError('');
+
+  try {
+    const result = await getAdminMembers();
+    setAdminMembers(result.members || []);
+  } catch (error) {
+    console.error('Admin member loading error:', error);
+    setAdminError(error.message || 'Unable to load member accounts.');
+  } finally {
+    setAdminLoading(false);
+  }
+};
   const handleSignUp = () => {
     const signupUrl =
       `${COGNITO_DOMAIN}/signup` +
@@ -782,8 +917,331 @@ function App() {
     </>
   );
 
+const AdminMembers = () => {
+  const [editingMembers, setEditingMembers] = useState({});
+  const [savingMember, setSavingMember] = useState('');
+  const [saveMessage, setSaveMessage] = useState('');
+  const [saveError, setSaveError] = useState('');
+
+  const statuses = [
+    'Applicant',
+    'Approved Member',
+    'Suspended',
+    'Rejected',
+    'Revoked'
+  ];
+
+  const availableRoles = [
+    'Applicant',
+    'Founder/CEO',
+    'Website Administrator',
+    'Forum Moderator',
+    'Rank Manager',
+    'User Manager',
+    'Department Manager'
+  ];
+
+  const availableDepartments = [
+    'LEO',
+    'FIRE',
+    'EMS',
+    'CIV'
+  ];
+
+  const filteredMembers = adminMembers.filter(member => {
+    const search = adminSearch.toLowerCase();
+
+    return (
+      (member.username || '').toLowerCase().includes(search) ||
+      (member.email || '').toLowerCase().includes(search) ||
+      (member.status || '').toLowerCase().includes(search)
+    );
+  });
+
+  const getEditingValues = member => (
+    editingMembers[member.userId] || {
+      status: member.status || 'Applicant',
+      roles: member.roles || ['Applicant'],
+      departments: member.departments || [],
+      rank: member.rank || ''
+    }
+  );
+
+  const updateEditingValues = (member, field, value) => {
+    setEditingMembers(previous => ({
+      ...previous,
+      [member.userId]: {
+        ...getEditingValues(member),
+        [field]: value
+      }
+    }));
+  };
+
+  const toggleArrayValue = (member, field, value) => {
+    const current = getEditingValues(member)[field] || [];
+
+    const updated = current.includes(value)
+      ? current.filter(item => item !== value)
+      : [...current.filter(item => item !== 'Applicant'), value];
+
+    updateEditingValues(member, field, updated);
+  };
+
+  const saveMember = async member => {
+    setSavingMember(member.userId);
+    setSaveMessage('');
+    setSaveError('');
+
+    try {
+      const values = getEditingValues(member);
+
+      await updateAdminMember(member.userId, {
+        status: values.status,
+        roles: values.roles,
+        departments: values.departments,
+        rank: values.rank.trim() || null
+      });
+
+      setSaveMessage(
+        `Successfully updated ${member.username || member.email || 'member'}.`
+      );
+
+      setEditingMembers(previous => {
+        const updated = { ...previous };
+        delete updated[member.userId];
+        return updated;
+      });
+
+      await loadAdminMembers();
+
+    } catch (error) {
+      console.error('Member update error:', error);
+      setSaveError(error.message || 'Unable to update member.');
+    } finally {
+      setSavingMember('');
+    }
+  };
+
+  if (!isWebsiteAdmin) {
+    return (
+      <div className="empty-state">
+        <ShieldAlert size={34}/>
+        <h2>Access Restricted</h2>
+        <p>You do not have permission to access website administration.</p>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <PageTitle
+        eyebrow="EXECUTIVE ADMINISTRATION"
+        title="Member Management"
+        desc="Review accounts, approve applicants, assign roles, manage departments, and maintain membership records."
+      />
+
+      <div className="form-card">
+        <div className="section-heading">
+          <div>
+            <h2>Registered Accounts</h2>
+            <p>{adminMembers.length} account(s) found</p>
+          </div>
+
+          <button
+            className="btn primary"
+            onClick={loadAdminMembers}
+            disabled={adminLoading || savingMember !== ''}
+          >
+            {adminLoading ? 'LOADING...' : 'REFRESH ACCOUNTS'}
+          </button>
+        </div>
+
+        <label>
+          Search accounts
+          <input
+            type="search"
+            placeholder="Username, email, or status..."
+            value={adminSearch}
+            onChange={e => setAdminSearch(e.target.value)}
+          />
+        </label>
+
+        {adminError && (
+          <div className="notice">
+            <ShieldAlert size={20}/>
+            <p>{adminError}</p>
+          </div>
+        )}
+
+        {saveMessage && (
+          <div className="notice">
+            <p>{saveMessage}</p>
+          </div>
+        )}
+
+        {saveError && (
+          <div className="notice">
+            <ShieldAlert size={20}/>
+            <p>{saveError}</p>
+          </div>
+        )}
+
+        {adminLoading && (
+          <p>Loading member accounts...</p>
+        )}
+
+        {!adminLoading && filteredMembers.length === 0 && (
+          <div className="empty-state">
+            <Users size={30}/>
+            <h2>No accounts found</h2>
+            <p>Try another search or refresh the account list.</p>
+          </div>
+        )}
+
+        <div className="resource-list">
+          {filteredMembers.map(member => {
+            const values = getEditingValues(member);
+            const isSaving = savingMember === member.userId;
+
+            return (
+              <div
+                className="resource-row"
+                key={member.userId}
+              >
+                <span className="resource-number">
+                  <Users size={20}/>
+                </span>
+
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{member.username || 'Unknown username'}</b>
+                  <small>{member.email || 'No email available'}</small>
+                  <small>User ID: {member.userId}</small>
+
+                  <label>
+                    Membership status
+                    <select
+                      value={values.status}
+                      disabled={isSaving}
+                      onChange={e =>
+                        updateEditingValues(
+                          member,
+                          'status',
+                          e.target.value
+                        )
+                      }
+                    >
+                      {statuses.map(status => (
+                        <option key={status} value={status}>
+                          {status}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    Department rank
+                    <input
+                      type="text"
+                      maxLength={100}
+                      placeholder="Enter rank or leave blank"
+                      value={values.rank}
+                      disabled={isSaving}
+                      onChange={e =>
+                        updateEditingValues(
+                          member,
+                          'rank',
+                          e.target.value
+                        )
+                      }
+                    />
+                  </label>
+
+                  <div style={{ marginTop: 14 }}>
+                    <b>Website roles</b>
+
+                    {availableRoles.map(role => (
+                      <label
+                        key={role}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          marginTop: 7
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={values.roles.includes(role)}
+                          disabled={isSaving}
+                          onChange={() =>
+                            toggleArrayValue(
+                              member,
+                              'roles',
+                              role
+                            )
+                          }
+                        />
+                        {role}
+                      </label>
+                    ))}
+                  </div>
+
+                  <div style={{ marginTop: 14 }}>
+                    <b>Department assignments</b>
+
+                    {availableDepartments.map(department => (
+                      <label
+                        key={department}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          marginTop: 7
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={values.departments.includes(department)}
+                          disabled={isSaving}
+                          onChange={() =>
+                            toggleArrayValue(
+                              member,
+                              'departments',
+                              department
+                            )
+                          }
+                        />
+                        {department}
+                      </label>
+                    ))}
+                  </div>
+
+                  <button
+                    className="btn primary"
+                    style={{ marginTop: 18 }}
+                    disabled={isSaving || savingMember !== ''}
+                    onClick={() => saveMember(member)}
+                  >
+                    {isSaving ? 'SAVING...' : 'SAVE MEMBER CHANGES'}
+                  </button>
+                </div>
+
+                <span className="file-type">
+                  {member.status || 'Unknown'}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+};
+
+
   const pageContent = {
     Home: <Home/>,
+    'Admin Members': <AdminMembers/>,
     About: <About/>,
     Departments: <Departments/>,
     Applications: <Applications/>,
@@ -1037,6 +1495,17 @@ function App() {
                 {n}
               </button>
             ))}
+            {isWebsiteAdmin && (
+              <button
+              className={page === 'Admin Members' ? 'active' : ''}
+              onClick={() => {
+                go('Admin Members');
+                loadAdminMembers();
+    }}
+  >
+    ADMINISTRATION
+  </button>
+)}
 
             <div className="member-login">
               <button
